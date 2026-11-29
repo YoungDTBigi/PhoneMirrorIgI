@@ -120,6 +120,40 @@ class H264Depacketizer {
   }
 }
 
+
+// ---------------- częstotliwość dźwięku ----------------
+// Strumień L16 nie mówi, jaka jest częstotliwość próbkowania. Szacujemy ją ze znaczników czasu RTP,
+// ale OSTROŻNIE: paczki po przycięciu Wi‑Fi przychodzą „hurtem” i dawniej fałszowały pomiar,
+// przez co dźwięk co jakiś czas zwalniał i obniżał się. Teraz:
+//  • mierzymy tylko na ciągłym odcinku (przerwa > 0,5 s zaczyna pomiar od nowa),
+//  • liczymy regresję liniową z ≥10 s zamiast z dwóch punktów,
+//  • zmieniamy częstotliwość dopiero po 3 zgodnych pomiarach (±1%), a w ramach jednej sesji tylko raz.
+class AudioRateLock {
+  constructor(initial = 44100) {
+    this.rate = initial; this.pts = []; this.lastT = 0; this.votes = 0; this.cand = 0; this.locked = false;
+  }
+  push(ts, now) {
+    if (this.lastT && now - this.lastT > 3000) { this.locked = false; this.votes = 0; } // nowa sesja
+    if (this.lastT && now - this.lastT > 500) this.pts = [];                             // przerwa
+    this.lastT = now;
+    if (this.locked) return;
+    const base = this.pts.length ? this.pts[0] : null;
+    const tsu = base ? base.ts + ((ts - base.raw) >>> 0) : 0;       // rozwinięcie licznika 32-bit
+    this.pts.push({ t: now, ts: tsu, raw: ts });
+    if (this.pts.length < 50 || now - this.pts[0].t < 10000) return;
+    // regresja liniowa ts(t)
+    const n = this.pts.length, t0 = this.pts[0].t, s0 = this.pts[0].ts;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const p of this.pts) { const x = (p.t - t0) / 1000, y = p.ts - s0; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+    const r = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+    this.pts = this.pts.slice(-Math.floor(n / 2));                  // okno przesuwne
+    const hit = [44100, 48000, 32000, 24000, 22050, 16000].find(c => Math.abs(r - c) / c < 0.01);
+    if (!hit) { this.votes = 0; return; }
+    if (hit === this.cand) this.votes++; else { this.cand = hit; this.votes = 1; }
+    if (this.votes >= 3) { this.rate = hit; this.locked = true; }
+  }
+}
+
 // ---------------- silnik UxPlay ----------------
 function findEngine(engineDir) {
   const exe = process.platform === 'win32' ? 'uxplay.exe' : 'uxplay';
@@ -213,7 +247,8 @@ function start({ port = +process.env.PORT || 8420, engineDir = null, dataDir = o
 
   // ---- dźwięk: RTP L16 (PCM 16 bit big-endian) ----
   const audio = dgram.createSocket({ type: 'udp4', recvBufferSize: 4 * 1024 * 1024 });
-  let aPrevTs = null, aPrevSamples = 0, aCh = 2, aRate = 44100, aT0 = 0, aTs0 = null;
+  let aPrevTs = null, aPrevSamples = 0, aCh = 2;
+  const aClock = new AudioRateLock();
   audio.on('message', (m, rinfo) => {
     if (!isLocal(rinfo.address) || m.length < 12 || (m[0] >> 6) !== 2) return;
     const cc = m[0] & 0x0f, ext = m[0] & 0x10, pad = m[0] & 0x20;
@@ -228,13 +263,8 @@ function start({ port = +process.env.PORT || 8420, engineDir = null, dataDir = o
       if (d > 0 && d < 20000 && aPrevSamples) { const ch = Math.round(aPrevSamples / 2 / d); if (ch === 1 || ch === 2) aCh = ch; }
     }
     aPrevTs = ts; aPrevSamples = bytes;
-    if (aTs0 === null || now - aT0 > 30000) { aTs0 = ts; aT0 = now; }
-    else if (now - aT0 > 5000) {
-      // AirPlay prawie zawsze daje 44,1 kHz; zmieniamy tylko przy wyraźnym dowodzie (pomiar z ≥5 s)
-      const r = ((ts - aTs0) >>> 0) / ((now - aT0) / 1000);
-      const hit = [44100, 48000, 32000, 22050, 16000].find(c => Math.abs(r - c) / c < 0.02);
-      if (hit) aRate = hit;
-    }
+    aClock.push(ts, now);
+    const aRate = aClock.rate;
     const head = Buffer.alloc(6); head[0] = 2; head[1] = aCh; head.writeUInt32BE(aRate, 2);
     const msg = Buffer.concat([head, m.subarray(off, end)]);
     for (const v of viewers) v.send(msg);
@@ -416,7 +446,7 @@ function lanIPs() {
   return out;
 }
 
-module.exports = { start, H264Depacketizer };
+module.exports = { start, H264Depacketizer, AudioRateLock };
 
 if (require.main === module) {
   start().then(({ port }) => {
